@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MoE Expert Router Arena — Qwen3.8 2.4T Visualization</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a1a;color:#e0e0f0;font-family:'Courier New',monospace;overflow:hidden}
+canvas{display:block;position:absolute;top:0;left:0}
+#ui{position:fixed;top:0;left:0;right:0;z-index:10;display:flex;justify-content:space-between;padding:8px 12px;background:linear-gradient(180deg,rgba(10,10,26,.95),rgba(10,10,26,0))}
+#mode-bar{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}
+.mbtn{background:rgba(0,180,220,.15);border:1px solid rgba(0,180,220,.4);color:#00b4dc;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:12px;font-family:inherit;transition:all .2s}
+.mbtn:hover,.mbtn.on{background:rgba(0,180,220,.4);border-color:#00b4dc;color:#fff}
+#hud{font-size:11px;color:#888;text-align:right;line-height:1.6}
+#hud span{color:#00b4dc}
+#log{position:fixed;bottom:0;left:0;right:0;max-height:80px;overflow-y:auto;background:rgba(10,10,26,.9);border-top:1px solid rgba(0,180,220,.2);padding:4px 12px;font-size:10px;color:#666;z-index:10}
+#log div{padding:1px 0}
+#log .r{color:#ff6b6b}
+#log .s{color:#51cf66}
+#log .i{color:#00b4dc}
+#title{position:fixed;top:50px;left:50%;transform:translateX(-50%);font-size:14px;color:rgba(255,255,255,.08);letter-spacing:8px;text-transform:uppercase;pointer-events:none;z-index:0}
+</style>
+</head>
+<body>
+<div id="title">MoE Expert Router Arena</div>
+<div id="ui">
+<div id="mode-bar">
+<button class="mbtn on" data-m="0">Expert Topology</button>
+<button class="mbtn" data-m="1">Routing Particles</button>
+<button class="mbtn" data-m="2">Architecture Pipeline</button>
+<button class="mbtn" data-m="3">Benchmark Arena</button>
+</div>
+<div id="hud">
+<div>Active Experts: <span id="h-exp">0</span></div>
+<div>Routing Count: <span id="h-rt">0</span></div>
+<div>Avg Latency: <span id="h-lat">0</span>ms</div>
+<div>Est. Cost: <span id="h-cost">$0</span>/M tokens</div>
+</div>
+</div>
+<canvas id="c"></canvas>
+<div id="log"></div>
+<script>
+// Seeded PRNG (Mulberry32)
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rng=new mulberry32(42);
+
+const DOMAINS=[
+{name:'Language',color:'#ff6b6b',experts:6},
+{name:'Code',color:'#ffd43b',experts:4},
+{name:'Math',color:'#6bcb77',experts:4},
+{name:'Vision',color:'#4d96ff',experts:3},
+{name:'Reasoning',color:'#9b59b6',experts:5},
+{name:'Knowledge',color:'#00b4dc',experts:4},
+{name:'Multimodal',color:'#fd7e14',experts:3}
+];
+const TOTAL_EXPERTS=30;
+const EXPERTS=[];
+const GROUP_CENTERS=[];
+
+// Generate expert positions deterministically
+let gi=0;
+DOMAINS.forEach((d,gi)=>{
+  const gcx=0.15+gi*0.12;
+  const gcy=0.5+(rng()-.5)*0.3;
+  GROUP_CENTERS.push({x:gcx,y:gcy,r:0.08});
+  for(let i=0;i<d.experts;i++){
+    EXPERTS.push({
+      domain:d.name,
+      color:d.color,
+      group:gi,
+      x:gcx+(rng()-.5)*.06,
+      y:gcy+(rng()-.5)*.06,
+      vx:0,vy:0,
+      activated:false,
+      activation:0,
+      id:DOMAINS.length*100+gi*10+i
+    });
+  }
+});
+
+// Force-directed layout iterations
+for(let iter=0;iter<50;iter++){
+  EXPERTS.forEach(e=>{e.vx=0;e.vy=0});
+  // Repulsion between all experts
+  for(let i=0;i<EXPERTS.length;i++){
+    for(let j=i+1;j<EXPERTS.length;j++){
+      const dx=EXPERTS[j].x-EXPERTS[i].x;
+      const dy=EXPERTS[j].y-EXPERTS[i].y;
+      const dist=Math.sqrt(dx*dx+dy*dy)+.001;
+      const force=.005/dist;
+      EXPERTS[i].vx-=dx*force;
+      EXPERTS[i].vy-=dy*force;
+      EXPERTS[j].vx+=dx*force;
+      EXPERTS[j].vy+=dy*force;
+    }
+  }
+  // Attraction to group center
+  EXPERTS.forEach(e=>{
+    const c=GROUP_CENTERS[e.group];
+    e.vx+=(c.x-e.x)*.01;
+    e.vy+=(c.y-e.y)*.01;
+  });
+  // Gravity toward center
+  EXPERTS.forEach(e=>{
+    e.vx+=(.5-e.x)*.001;
+    e.vy+=(.5-e.y)*.001;
+  });
+  // Apply
+  EXPERTS.forEach(e=>{
+    e.x+=e.vx*.5;e.y+=e.vy*.5;
+    e.x=Math.max(.05,Math.min(.95,e.x));
+    e.y=Math.max(.05,Math.min(.95,e.y));
+  });
+}
+
+// Particle system
+const PARTICLES=[];
+const MAX_PARTICLES=80;
+let routingCount=0;
+let avgLatency=0;
+let latencySum=0;
+
+function spawnParticle(src,dst){
+  if(PARTICLES.length>=MAX_PARTICLES){
+    PARTICLES.shift();
+  }
+  const trail=[];
+  const p={
+    x:src.x,y:src.y,
+    tx:dst.x,ty:dst.y,
+    progress:0,
+    speed:.008+rng()*.004,
+    color:src.color,
+    trail:[],
+    latency:5+rng()*15
+  };
+  PARTICLES.push(p);
+  src.activated=true;src.activation=1;
+  dst.activated=true;dst.activation=1;
+  routingCount++;
+  latencySum+=p.latency;
+  avgLatency=latencySum/Math.min(routingCount,100);
+}
+
+// Token input simulation
+const TOKENS=['The','model','processes','tokens','through','the','expert','routing','layer','and','selects','the','top','2','experts','for','each','position','with','confidence','scores','of','0.95','and','0.87','for','math','and','reasoning','tasks'];
+let tokenIdx=0;
+
+function addLog(msg,cls){
+  const log=document.getElementById('log');
+  const d=document.createElement('div');
+  d.className=cls||'';
+  const t=new Date().toLocaleTimeString();
+  d.textContent=`[${t}] ${msg}`;
+  log.appendChild(d);
+  if(log.children.length>20)log.removeChild(log.firstChild);
+  log.scrollTop=log.scrollHeight;
+}
+
+// Benchmark data
+const BENCHMARKS=[
+  {name:'MMLU',weight:0},
+  {name:'HumanEval',weight:0},
+  {name:'GSM8K',weight:0},
+  {name:'SQuAD',weight:0},
+  {name:'BIG-Bench',weight:0},
+  {name:'TruthfulQA',weight:0}
+];
+BENCHMARKS.forEach(b=>{b.weight=.15+rng()*.85});
+
+const MODELS=[
+  {name:'Qwen3.8\n2.4T',color:'#00b4dc',params:2400,maxExperts:2,activeExperts:512,throughput:145,cost:0.12,benchmarks:[]},
+  {name:'DeepSeek\nV4 Pro',color:'#ff6b6b',params:671,maxExperts:2,activeExperts:8,throughput:120,cost:0.08,benchmarks:[]},
+  {name:'Kimi K3\n744B',color:'#ffd43b',params:744,maxExperts:2,activeExperts:21504,throughput:95,cost:0.15,benchmarks:[]}
+];
+MODELS.forEach(m=>{
+  BENCHMARKS.forEach((b,i)=>{
+    m.benchmarks.push(Math.min(1,.3+rng()*.7));
+  });
+});
+
+let currentMode=0;
+let animFrame;
+let canvas,ctx;
+let W,H,dpr;
+let hoveredExpert=null;
+let mouseX=0,mouseY=0;
+let touchStartX=0;
+
+function resize(){
+  dpr=window.devicePixelRatio||1;
+  W=window.innerWidth;H=window.innerHeight;
+  canvas=document.getElementById('c');
+  ctx=canvas.getContext('2d');
+  canvas.width=W*dpr;canvas.height=H*dpr;
+  canvas.style.width=W+'px';canvas.style.height=H+'px';
+  ctx.scale(dpr,dpr);
+}
+window.addEventListener('resize',resize);
+
+// Mode switching
+document.querySelectorAll('.mbtn').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    const m=parseInt(btn.dataset.m);
+    setMode(m);
+  });
+});
+
+function setMode(m){
+  currentMode=m;
+  document.querySelectorAll('.mbtn').forEach((b,i)=>{
+    b.classList.toggle('on',i===m);
+  });
+  PARTICLES.length=0;
+  addLog(`Mode switched to: ${['Expert Topology','Routing Particles','Architecture Pipeline','Benchmark Arena'][m]}`,'i');
+}
+
+// Touch swipe
+document.addEventListener('touchstart',e=>{
+  touchStartX=e.touches[0].clientX;
+});
+document.addEventListener('touchend',e=>{
+  const dx=e.changedTouches[0].clientX-touchStartX;
+  if(Math.abs(dx)>50){
+    if(dx>0)setMode((currentMode-1+4)%4);
+    else setMode((currentMode+1)%4);
+  }
+});
+
+// Hover detection
+document.addEventListener('mousemove',e=>{
+  mouseX=e.clientX;mouseY=e.clientY;
+});
+
+// Main render
+function render(){
+  ctx.clearRect(0,0,W,H);
+
+  // Background grid
+  ctx.strokeStyle='rgba(0,180,220,.06)';
+  ctx.lineWidth=1;
+  const gs=40;
+  for(let x=0;x<W;x+=gs){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+  for(let y=0;y<H;y+=gs){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+
+  if(currentMode===0)renderTopology();
+  else if(currentMode===1)renderRouting();
+  else if(currentMode===2)renderPipeline();
+  else if(currentMode===3)renderBenchmark();
+
+  // Update HUD
+  const activeCount=EXPERTS.filter(e=>e.activation>0).length;
+  document.getElementById('h-exp').textContent=activeCount;
+  document.getElementById('h-rt').textContent=routingCount;
+  document.getElementById('h-lat').textContent=avgLatency.toFixed(1);
+  document.getElementById('h-cost').textContent='$'+(MODELS[0].cost*(avgLatency/10)).toFixed(4);
+
+  animFrame=requestAnimationFrame(render);
+}
+
+function renderTopology(){
+  const cx=W/2,cy=H/2;
+
+  // Draw group regions
+  GROUP_CENTERS.forEach((c,i)=>{
+    const gx=c.x*W,gy=c.y*H,gr=c.r*Math.min(W,H);
+    ctx.beginPath();
+    ctx.arc(gx,gy,gr,0,Math.PI*2);
+    ctx.fillStyle=DOMAINS[i].color+'10';
+    ctx.fill();
+    ctx.strokeStyle=DOMAINS[i].color+'40';
+    ctx.lineWidth=1;
+    ctx.stroke();
+    // Label
+    ctx.fillStyle=DOMAINS[i].color+'80';
+    ctx.font='11px Courier New';
+    ctx.textAlign='center';
+    ctx.fillText(DOMAINS[i].name,gx,gy-gr-8);
+  });
+
+  // Draw connections between nearby experts
+  for(let i=0;i<EXPERTS.length;i++){
+    for(let j=i+1;j<EXPERTS.length;j++){
+      if(EXPERTS[i].domain!==EXPERTS[j].domain){
+        const dx=EXPERTS[j].x-EXPERTS[i].x;
+        const dy=EXPERTS[j].y-EXPERTS[i].y;
+        const dist=Math.sqrt(dx*dx+dy*dy);
+        if(dist<.15){
+          const alpha=(1-dist/.15)*.15*EXPERTS[i].activation;
+          ctx.strokeStyle=DOMAINS[EXPERTS[i].group].color+Math.floor(alpha*255).toString(16).padStart(2,'0');
+          ctx.beginPath();
+          ctx.moveTo(EXPERTS[i].x*W,EXPERTS[i].y*H);
+          ctx.lineTo(EXPERTS[j].x*W,EXPERTS[j].y*H);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  // Draw expert nodes
+  EXPERTS.forEach(e=>{
+    const ex=e.x*W,ey=e.y*H;
+    const r=6+e.activation*8;
+
+    // Glow
+    if(e.activation>.1){
+      const glow=ctx.createRadialGradient(ex,ey,0,ex,ey,r*3);
+      glow.addColorStop(0,e.color+Math.floor(e.activation*80).toString(16).padStart(2,'0'));
+      glow.addColorStop(1,e.color+'00');
+      ctx.beginPath();
+      ctx.arc(ex,ey,r*3,0,Math.PI*2);
+      ctx.fillStyle=glow;
+      ctx.fill();
+    }
+
+    // Node
+    ctx.beginPath();
+    ctx.arc(ex,ey,r,0,Math.PI*2);
+    const grad=ctx.createRadialGradient(ex-r*.3,ey-r*.3,0,ex,ey,r);
+    grad.addColorStop(0,'#fff');
+    grad.addColorStop(.5,e.color);
+    grad.addColorStop(1,e.color+'40');
+    ctx.fillStyle=grad;
+    ctx.fill();
+
+    // Border
+    ctx.strokeStyle=e.activated?'#fff':e.color+'60';
+    ctx.lineWidth=e.activated?2:1;
+    ctx.stroke();
+  });
+
+  // Tooltip
+  const hover=EXPERTS.find(e=>{
+    const dx=(e.x*W)-mouseX;const dy=(e.y*H)-mouseY;
+    return Math.sqrt(dx*dx+dy*dy)<20;
+  });
+  if(hover){
+    ctx.fillStyle='rgba(10,10,26,.9)';
+    const tx=hover.x*W+15,ty=hover.y*H-40;
+    ctx.fillRect(tx,ty,180,50);
+    ctx.strokeStyle=hover.color;
+    ctx.strokeRect(tx,ty,180,50);
+    ctx.fillStyle='#fff';
+    ctx.font='12px Courier New';
+    ctx.fillText(`Expert #${hover.id} — ${hover.domain}`,tx+8,ty+18);
+    ctx.fillStyle='#aaa';
+    ctx.font='10px Courier New';
+    ctx.fillText(`Activation: ${hover.activation.toFixed(2)}`,tx+8,ty+35);
+    ctx.fillText(`Click to activate`,tx+8,ty+47);
+  }
+}
+
+function renderRouting(){
+  const cx=W/2,cy=H/2;
+
+  // Spawn new particles periodically
+  if(rng()<.05){
+    const src=EXPERTS[Math.floor(rng()*EXPERTS.length)];
+    const dst=EXPERTS[Math.floor(rng()*EXPERTS.length)];
+    if(src!==dst)spawnParticle(src,dst);
+  }
+
+  // Draw connections
+  EXPERTS.forEach(e=>{
+    if(e.activation>.2){
+      ctx.beginPath();
+      ctx.arc(e.x*W,e.y*H,8+e.activation*5,0,Math.PI*2);
+      ctx.strokeStyle=e.color+Math.floor(e.activation*40).toString(16).padStart(2,'0');
+      ctx.lineWidth=1;
+      ctx.stroke();
+    }
+  });
+
+  // Draw particles
+  PARTICLES.forEach(p=>{
+    p.progress+=p.speed;
+    if(p.progress>=1){return}
+
+    // Trail
+    p.trail.push({x:p.x,y:p.y});
+    if(p.trail.length>15)p.trail.shift();
+
+    for(let i=0;i<p.trail.length;i++){
+      const t=p.trail[i];
+      const alpha=i/p.trail.length*.5;
+      ctx.beginPath();
+      ctx.arc(t.x,t.y,2,0,Math.PI*2);
+      ctx.fillStyle=p.color+Math.floor(alpha*255).toString(16).padStart(2,'0');
+      ctx.fill();
+    }
+
+    // Current pos
+    p.x=p.x+(p.tx-p.x)*p.speed*5;
+    p.y=p.y+(p.ty-p.y)*p.speed*5;
+
+    // Sparkle
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,3,0,Math.PI*2);
+    ctx.fillStyle='#fff';
+    ctx.fill();
+  });
+
+  // Remove old particles
+  for(let i=PARTICLES.length-1;i>=0;i--){
+    if(PARTICLES[i].progress>=1)PARTICLES.splice(i,1);
+  }
+
+  // Token display
+  ctx.fillStyle='rgba(10,10,26,.7)';
+  ctx.fillRect(W/2-200,H-120,400,60);
+  ctx.strokeStyle='rgba(0,180,220,.3)';
+  ctx.strokeRect(W/2-200,H-120,400,60);
+  ctx.fillStyle='#00b4dc';
+  ctx.font='13px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText(`Processing token: "${TOKENS[tokenIdx%TOKENS.length]}"`,W/2,H-95);
+  ctx.fillStyle='#aaa';
+  ctx.font='11px Courier New';
+  const top2=EXPERTS.slice(0,2).map(e=>`${e.domain}(${(e.activation*100).toFixed(0)}%)`).join(' vs ');
+  ctx.fillText(`Top-2 routing → ${top2}`,W/2,H-75);
+  ctx.fillText(`Latency: ${avgLatency.toFixed(1)}ms | Tokens processed: ${routingCount}`,W/2,H-55);
+}
+
+function renderPipeline(){
+  const stages=[
+    {name:'Input Tokens',x:.1,y:.5,color:'#ff6b6b'},
+    {name:'Token\nEmbedding',x:.28,y:.5,color:'#ffd43b'},
+    {name:'Attention\nLayers',x:.45,y:.5,color:'#6bcb77'},
+    {name:'Expert Gate\n(Top-2)',x:.62,y:.5,color:'#4d96ff'},
+    {name:'Expert\nProcessing',x:.78,y:.5,color:'#9b59b6'},
+    {name:'Output\nProjection',x:.93,y:.5,color:'#00b4dc'}
+  ];
+
+  // Draw pipeline stages
+  stages.forEach((s,i)=>{
+    const sx=s.x*W,sy=s.y*H;
+    const sw=80,sh=100;
+
+    // Stage box
+    ctx.fillStyle='rgba(10,10,26,.8)';
+    ctx.fillRect(sx-sw/2,sy-sh/2,sw,sh);
+    ctx.strokeStyle=s.color;
+    ctx.lineWidth=2;
+    ctx.strokeRect(sx-sw/2,sy-sh/2,sw,sh);
+
+    // Label
+    ctx.fillStyle=s.color;
+    ctx.font='bold 10px Courier New';
+    ctx.textAlign='center';
+    const lines=s.name.split('\n');
+    lines.forEach((l,li)=>{
+      ctx.fillText(l,sx,sy-sh/2+20+li*14);
+    });
+
+    // Arrow to next
+    if(i<stages.length-1){
+      const nx=stages[i+1].x*W;
+      ctx.beginPath();
+      ctx.moveTo(sx+sw/2,sy);
+      ctx.lineTo(nx-sw/2,sy);
+      ctx.strokeStyle='rgba(255,255,255,.2)';
+      ctx.lineWidth=2;
+      ctx.stroke();
+      // Arrowhead
+      ctx.beginPath();
+      ctx.moveTo(nx-sw/2,sy-6);
+      ctx.lineTo(nx-sw/2,sy+6);
+      ctx.lineTo(nx-sw/2-10,sy);
+      ctx.closePath();
+      ctx.fillStyle='rgba(255,255,255,.3)';
+      ctx.fill();
+    }
+  });
+
+  // Residual loop
+  ctx.setLineDash([5,5]);
+  ctx.beginPath();
+  ctx.moveTo(.13*W,.35*H);
+  ctx.quadraticCurveTo(.13*W,.1*H,.93*W,.1*H);
+  ctx.lineTo(.93*W,.25*H);
+  ctx.strokeStyle='rgba(0,180,220,.3)';
+  ctx.lineWidth=1;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle='rgba(0,180,220,.5)';
+  ctx.font='9px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('Residual Connection',.53*W,.08*H);
+
+  // Animated particles along pipeline
+  if(rng()<.08){
+    const si=Math.floor(rng()*(stages.length-1));
+    const s1=stages[si],s2=stages[si+1];
+    const p={
+      x:(s1.x+s2.x)*.5*W,y:(s1.y+s2.y)*.5*H,
+      progress:0,
+      speed:.015+rng()*.01,
+      color:s1.color
+    };
+    PARTICLES.push(p);
+  }
+
+  PARTICLES.forEach(p=>{
+    p.progress+=p.speed;
+    if(p.progress>=1){return}
+    const si=Math.floor(p.progress*(stages.length-1));
+    if(si>=stages.length-1)return;
+    const s1=stages[si],s2=stages[si+1];
+    const t=p.progress*(stages.length-1)-si;
+    p.x=s1.x*W+(s2.x*W-s1.x*W)*t;
+    p.y=s1.y*H+(s2.y*H-s1.y*H)*t;
+
+    // Trail
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,2,0,Math.PI*2);
+    ctx.fillStyle=p.color;
+    ctx.globalAlpha=.6;
+    ctx.fill();
+    ctx.globalAlpha=1;
+
+    // Sparkle
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,4,0,Math.PI*2);
+    ctx.strokeStyle=p.color+'80';
+    ctx.lineWidth=1;
+    ctx.stroke();
+  });
+
+  // Info panel
+  ctx.fillStyle='rgba(10,10,26,.7)';
+  ctx.fillRect(W/2-220,H-100,440,60);
+  ctx.strokeStyle='rgba(0,180,220,.3)';
+  ctx.strokeRect(W/2-220,H-100,440,60);
+  ctx.fillStyle='#e0e0f0';
+  ctx.font='12px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText(`Qwen3.8-2.4T: 2.4T Parameters | 30 Experts | Top-2 Routing`,W/2,H-78);
+  ctx.fillStyle='#00b4dc';
+  ctx.fillText(`Delta Attention | LRU Cache | Disk Streaming`,W/2,H-60);
+  ctx.fillStyle='#aaa';
+  ctx.font='11px Courier New';
+  ctx.fillText('Click to inject tokens into pipeline',W/2,H-42);
+}
+
+function renderBenchmark(){
+  const cx=W/2,cy=H*.42;
+  const maxR=Math.min(W,H)*.28;
+
+  // Title
+  ctx.fillStyle='#fff';
+  ctx.font='bold 16px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('Benchmark Arena',cx,cy-maxR-40);
+
+  // Radar chart for each model
+  MODELS.forEach((m,mi)=>{
+    const ox=cx+(mi-.5)*maxR*1.5;
+
+    // Model label
+    ctx.fillStyle=m.color;
+    ctx.font='bold 13px Courier New';
+    ctx.fillText(m.name,ox,cy-maxR-60);
+
+    ctx.fillStyle='#aaa';
+    ctx.font='10px Courier New';
+    ctx.fillText(`${(m.params).toExponential(1)} params | ${m.activeExperts.toLocaleString()} active experts`,ox,cy-maxR-45);
+
+    const levels=4;
+    for(let l=1;l<=levels;l++){
+      const r=maxR*l/levels;
+      ctx.beginPath();
+      for(let a=0;a<BENCHMARKS.length;a++){
+        const angle=-Math.PI/2+a*Math.PI*2/BENCHMARKS.length;
+        const x=ox+Math.cos(angle)*r;
+        const y=cy+Math.sin(angle)*r;
+        if(a===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle='rgba(255,255,255,.1)';
+      ctx.lineWidth=1;
+      ctx.stroke();
+    }
+
+    // Axes and labels
+    BENCHMARKS.forEach((b,bi)=>{
+      const angle=-Math.PI/2+bi*Math.PI*2/BENCHMARKS.length;
+      ctx.beginPath();
+      ctx.moveTo(ox,cy);
+      ctx.lineTo(ox+Math.cos(angle)*maxR,cy+Math.sin(angle)*maxR);
+      ctx.strokeStyle='rgba(255,255,255,.1)';
+      ctx.stroke();
+
+      // Label
+      const lx=ox+Math.cos(angle)*(maxR+20);
+      const ly=cy+Math.sin(angle)*(maxR+20);
+      ctx.fillStyle='#888';
+      ctx.font='9px Courier New';
+      ctx.textAlign='center';
+      ctx.fillText(b.name,lx,ly);
+    });
+
+    // Data polygon
+    ctx.beginPath();
+    BENCHMARKS.forEach((b,bi)=>{
+      const angle=-Math.PI/2+bi*Math.PI*2/BENCHMARKS.length;
+      const val=m.benchmarks[bi];
+      const r=maxR*val;
+      const x=ox+Math.cos(angle)*r;
+      const y=cy+Math.sin(angle)*r;
+      if(bi===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+    });
+    ctx.closePath();
+    ctx.fillStyle=m.color+'30';
+    ctx.fill();
+    ctx.strokeStyle=m.color;
+    ctx.lineWidth=2;
+    ctx.stroke();
+
+    // Data points
+    BENCHMARKS.forEach((b,bi)=>{
+      const angle=-Math.PI/2+bi*Math.PI*2/BENCHMARKS.length;
+      const val=m.benchmarks[bi];
+      const r=maxR*val;
+      const x=ox+Math.cos(angle)*r;
+      const y=cy+Math.sin(angle)*r;
+      ctx.beginPath();
+      ctx.arc(x,y,3,0,Math.PI*2);
+      ctx.fillStyle=m.color;
+      ctx.fill();
+    });
+  });
+
+  // Comparison stats below
+  const sy=cy+maxR+60;
+  ctx.fillStyle='rgba(10,10,26,.7)';
+  ctx.fillRect(W/2-300,sy,600,80);
+  ctx.strokeStyle='rgba(0,180,220,.3)';
+  ctx.strokeRect(W/2-300,sy,600,80);
+
+  ctx.fillStyle='#e0e0f0';
+  ctx.font='12px Courier New';
+  ctx.textAlign='center';
+  ctx.fillText('Model Comparison',W/2,sy+20);
+
+  MODELS.forEach((m,i)=>{
+    const bx=W/2-250+i*250;
+    ctx.fillStyle=m.color;
+    ctx.font='bold 11px Courier New';
+    ctx.fillText(m.name.split('\n')[0],bx,sy+42);
+    ctx.fillStyle='#aaa';
+    ctx.font='10px Courier New';
+    ctx.fillText(`Throughput: ${m.throughput} tok/s`,bx,sy+58);
+    ctx.fillText(`Cost: $${m.cost}/M tokens`,bx,sy+72);
+  });
+}
+
+// Click to activate experts
+document.addEventListener('click',e=>{
+  if(currentMode===0||currentMode===1){
+    EXPERTS.forEach(exp=>{
+      const dx=(exp.x*W)-e.clientX;
+      const dy=(exp.y*H)-e.clientY;
+      if(Math.sqrt(dx*dx+dy*dy)<30){
+        exp.activated=true;
+        exp.activation=1;
+        // Spawn routing particle from this expert to a random peer
+        const peer=EXPERTS.filter(p=>p!==exp)[Math.floor(Math.random()*EXPERTS.length)];
+        spawnParticle(exp,peer);
+        addLog(`Expert #${exp.id} (${exp.domain}) activated → routed to #${peer.id}`,'s');
+      }
+    });
+  }
+  if(currentMode===2){
+    tokenIdx++;
+    addLog(`Token "${TOKENS[tokenIdx%TOKENS.length]}" injected into pipeline`,'i');
+  }
+});
+
+// Decay activation
+function decayActivation(){
+  EXPERTS.forEach(e=>{
+    if(e.activation>0){
+      e.activation=Math.max(0,e.activation-.005);
+    }
+  });
+}
+setInterval(decayActivation,100);
+
+// Init
+resize();
+addLog('MoE Expert Router Arena initialized','s');
+addLog('Click experts to activate routing | Swipe to change mode','i');
+render();
+</script>
+</body>
+</html>
